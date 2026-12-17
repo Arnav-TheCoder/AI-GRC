@@ -12,7 +12,6 @@ from ..config import settings
 from ..services.zip_inspector import inspect_zip
 from ..services.assessment_engine import run_preliminary_assessment
 from ..services.dataset_inspector import inspect_csv
-from ..services.dataset_inspector import inspect_csv
 
 router = APIRouter(prefix="/api/assessments", tags=["assessments"])
 ALLOWED_DATASET_KINDS = {"training", "validation", "test"}
@@ -143,29 +142,118 @@ def run_assessment(assessment_id: int, db: Session = Depends(get_db), user: User
     return item
 
 # Adaptive questionnaire and evidence-driven risk assessment endpoints.
+# The interviewer uses transparent rule-based branching. It does not claim to
+# generate free-form LLM responses or independently verify user declarations.
 from ..models import Question, Risk
+from ..services.questioning_agent import (
+    MAX_FOLLOW_UPS_PER_DOMAIN,
+    generate_follow_up_questions,
+)
 from pydantic import BaseModel, Field
 
 QUESTION_BANK = [
- ("Governance", "Who is the accountable owner of this AI system, and who approves deployment and material changes?"),
- ("Governance", "What documented AI policies, review procedures or model lifecycle approvals apply to this system?"),
- ("Impact", "Who may be affected by this model's outputs, including people who do not directly use it?"),
- ("Deployment", "In which countries and operational environments will this system be made available?"),
- ("Data", "What are the sources, collection permissions, retention rules and known limitations of the datasets?"),
- ("Fairness", "Which relevant user or demographic groups were evaluated, and what were the group-wise results?"),
- ("Performance", "What evaluation metrics and acceptance thresholds were defined before testing? Please attach evaluation results."),
- ("Privacy", "Does the system process personal or sensitive data? What privacy safeguards and retention controls exist?"),
- ("Security", "What security testing, dependency scanning and access controls have been performed?"),
- ("Human oversight", "Can a qualified human review, override or stop model-driven decisions? Describe the workflow."),
- ("Safety", "What foreseeable failure modes or misuse scenarios were tested, and what safeguards exist?"),
+ ("Governance", "Who is accountable for this AI system, and who approves deployment, material changes and retirement?"),
+ ("Governance", "Which documented AI policies, review procedures and lifecycle approvals govern this system?"),
+ ("Impact", "Who may be affected by this system's outputs, including people who do not directly use it?"),
+ ("Deployment", "Where will the system be deployed, who can access it, and in which countries or operational settings?"),
+ ("Data", "What are the data sources, collection permissions, retention rules, and known dataset limitations?"),
+ ("Fairness", "Which relevant groups were evaluated, what group-wise results were obtained, and how were disparities addressed?"),
+ ("Performance", "Which task-specific metrics and acceptance thresholds were set, and what evaluation results demonstrate that they were met?"),
+ ("Privacy", "Does the system process personal or sensitive information? Describe the safeguards, lawful basis, access and retention controls."),
+ ("Security", "What security testing, dependency scanning, access controls and vulnerability management have been completed?"),
+ ("Human oversight", "At which points can a qualified person review, override, pause or stop the system, and how does that work in practice?"),
+ ("Safety", "Which foreseeable failure modes, misuse cases and harmful outcomes were tested, and what safeguards address them?"),
  ("Monitoring", "How are performance, data drift, incidents and model changes monitored after deployment?"),
- ("Transparency", "How are users informed that AI is involved, and what explanations or limitations are provided?"),
- ("Incident response", "Who receives AI incident reports, and how can the model be rolled back or withdrawn?"),
+ ("Transparency", "How are affected people told that AI is being used, and what explanations, limitations or appeal routes are available?"),
+ ("Incident response", "Who receives AI incident reports, how are incidents escalated, and how can the model be rolled back or withdrawn?"),
 ]
+
+DOMAIN_FOLLOWUPS = {
+ "Governance": "Please identify the responsible role or team, the approval record, and the date or review frequency. If no formal owner or policy exists, describe the interim accountability arrangement.",
+ "Impact": "Please name the affected stakeholder groups and describe one realistic benefit and one plausible harm for each high-impact group. How were these impacts identified?",
+ "Deployment": "Please specify the deployment environment, user population, geographic scope, and whether outputs directly influence consequential decisions.",
+ "Data": "Please provide concrete dataset names or source categories, collection dates, permissions or legal basis, retention periods, and the person responsible for data stewardship.",
+ "Fairness": "Please identify the groups and metrics used, provide the measured results or report location, and explain what action is taken if a disparity exceeds your threshold.",
+ "Performance": "Please state the evaluation dataset, sample size, metric values, acceptance thresholds, and who reviewed the results. If testing has not happened, give a target date and owner.",
+ "Privacy": "Please identify the data types involved, where they are stored, who can access them, retention/deletion controls, and whether a privacy impact review was completed.",
+ "Security": "Please list the tests or scans performed, their dates, unresolved findings, severity, and remediation owner. If no testing was performed, explain the reason and planned date.",
+ "Human oversight": "Please describe who reviews an output, what information they see, how they can override it, and what happens when they disagree with the model.",
+ "Safety": "Please give one tested failure or misuse scenario, the observed result, the mitigation, and any residual risk that remains unresolved.",
+ "Monitoring": "Please state the monitored metrics, alert thresholds, review frequency, incident owner, and what action is taken when a threshold is breached.",
+ "Transparency": "Please share the user-facing notice or explanation, when it is shown, and how a person can challenge or appeal an output.",
+ "Incident response": "Please identify the incident owner, reporting channel, escalation timeframe, rollback decision-maker, and the most recent exercise or test.",
+}
+
+VAGUE_MARKERS = (
+ "not sure", "don't know", "do not know", "unknown", "not available",
+ "not applicable", "n/a", "no idea", "not yet", "not done", "none",
+ "no formal", "we haven't", "we have not", "not implemented",
+)
+RISK_MARKERS = (
+ "no testing", "not tested", "no monitoring", "no oversight", "no review",
+ "personal data", "sensitive data", "children", "biometric", "health data",
+ "financial decision", "automated decision", "production", "public access",
+ "security issue", "breach", "bias", "discrimination", "hallucination",
+)
 
 class AnswerPayload(BaseModel):
     answer: str = Field(min_length=1, max_length=12000)
     evidence_note: str = Field(default="", max_length=4000)
+
+def _question_payload(rows):
+    answered = sum(bool(row.answer and row.answer.strip()) for row in rows)
+    evidence_gaps = sum(bool(row.answer and row.answer.strip() and not (row.evidence_note or "").strip()) for row in rows)
+    return {
+        "total": len(rows),
+        "answered": answered,
+        "open": len(rows) - answered,
+        "follow_ups": sum(row.question.startswith("Follow-up:") for row in rows),
+        "evidence_gaps": evidence_gaps,
+        "complete": bool(rows) and answered == len(rows),
+        "progress_percent": round(answered / len(rows) * 100) if rows else 0,
+        "questions": [
+            {
+                "id": row.id,
+                "domain": row.domain,
+                "question": row.question,
+                "answer": row.answer,
+                "evidence_note": row.evidence_note,
+                "status": row.status,
+                "kind": "follow_up" if row.question.startswith("Follow-up:") else "primary",
+                "evidence_missing": bool(row.answer and row.answer.strip() and not (row.evidence_note or "").strip()),
+            }
+            for row in rows
+        ],
+    }
+
+def _make_follow_up(row, answer, evidence_note, db, assessment_id):
+    # A follow-up is only generated from a primary question. This prevents
+    # unbounded chains and keeps the interview finite and reviewable.
+    if row.question.startswith("Follow-up:"):
+        return None
+    existing = db.query(Question).filter(
+        Question.assessment_id == assessment_id,
+        Question.domain == row.domain,
+        Question.question.startswith("Follow-up:")
+    ).count()
+    if existing:
+        return None
+
+    normalized = answer.lower()
+    is_vague = len(answer.strip()) < 65 or any(marker in normalized for marker in VAGUE_MARKERS)
+    has_risk_signal = any(marker in normalized for marker in RISK_MARKERS)
+    lacks_evidence = not (evidence_note or "").strip()
+    if not (is_vague or has_risk_signal):
+        return None
+
+    prompt = DOMAIN_FOLLOWUPS.get(row.domain, "Please provide a concrete example, the supporting evidence, and the person responsible.")
+    if is_vague:
+        prompt = "Your response does not yet provide enough detail to assess this area. " + prompt
+    elif has_risk_signal:
+        prompt = "Your response indicates a potential risk that needs clarification. " + prompt
+    if lacks_evidence:
+        prompt += " Where possible, identify the supporting document, test result, policy or record and where it can be reviewed."
+    return "Follow-up: " + prompt
 
 @router.post("/{assessment_id}/agent/start")
 def start_agent(assessment_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
@@ -173,32 +261,85 @@ def start_agent(assessment_id: int, db: Session = Depends(get_db), user: User = 
     existing = db.query(Question).filter(Question.assessment_id == assessment_id).count()
     if not existing:
         info = next((u.inspection or {} for u in item.uploads if u.upload_kind == "model"), {})
-        model_files = info.get("model_files", [])
-        model_hint = "The uploaded archive contains recognized model artifacts. " if model_files else "No recognized model artifact was identified. "
+        model_hint = f"For {item.model_name} ({item.model_type}), intended for {item.intended_use[:240]}: "
+        if item.deployment_context:
+            model_hint += f"Deployment context: {item.deployment_context[:180]}. "
         for domain, question in QUESTION_BANK:
-            if domain == "Security" and not info: continue
+            if domain == "Security" and not info:
+                continue
             db.add(Question(assessment_id=assessment_id, domain=domain, question=model_hint + question))
         db.commit()
-    item.status = "Questionnaire in progress"
+    rows = db.query(Question).filter(Question.assessment_id == assessment_id).order_by(Question.id).all()
+    summary = _question_payload(rows)
+    item.status = "Questionnaire completed" if summary["complete"] else "Questionnaire in progress"
     db.commit()
-    return agent_questions(assessment_id, db, user)
+    return summary
 
 @router.get("/{assessment_id}/agent/questions")
 def agent_questions(assessment_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     get_assessment_or_404(db, assessment_id, user)
     rows = db.query(Question).filter(Question.assessment_id == assessment_id).order_by(Question.id).all()
-    return {"total": len(rows), "answered": sum(bool(x.answer) for x in rows), "questions": [
-        {"id": x.id, "domain": x.domain, "question": x.question, "answer": x.answer,
-         "evidence_note": x.evidence_note, "status": x.status} for x in rows]}
+    return _question_payload(rows)
 
 @router.post("/{assessment_id}/agent/questions/{question_id}/answer")
 def answer_question(assessment_id: int, question_id: int, payload: AnswerPayload, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    get_assessment_or_404(db, assessment_id, user)
+    item = get_assessment_or_404(db, assessment_id, user)
     row = db.query(Question).filter(Question.id == question_id, Question.assessment_id == assessment_id).first()
-    if not row: raise HTTPException(404, "Question not found")
-    row.answer, row.evidence_note, row.status = payload.answer, payload.evidence_note, "answered"
+    if not row:
+        raise HTTPException(404, "Question not found")
+    row.answer = payload.answer.strip()
+    row.evidence_note = payload.evidence_note.strip()
+    row.status = "answered"
+    db.commit()  # Preserve the user's answer even if the external API is unavailable.
+
+    domain_rows = db.query(Question).filter(
+        Question.assessment_id == assessment_id, Question.domain == row.domain
+    ).order_by(Question.id).all()
+    existing_followups = [q for q in domain_rows if q.question.startswith("Follow-up:")]
+    remaining_slots = max(0, MAX_FOLLOW_UPS_PER_DOMAIN - len(existing_followups))
+    domain_history = [
+        {"question": q.question, "answer": q.answer or "", "evidence_note": q.evidence_note or ""}
+        for q in domain_rows if q.answer
+    ]
+    existing_questions = [q.question.removeprefix("Follow-up: ") for q in domain_rows]
+
+    generated = generate_follow_up_questions(
+        assessment=item,
+        domain=row.domain,
+        current_question=row.question,
+        answer=row.answer,
+        evidence_note=row.evidence_note,
+        domain_history=domain_history,
+        existing_questions=existing_questions,
+        remaining_slots=remaining_slots,
+    )
+    agent_mode = "Groq" if generated is not None else "Rule-based fallback"
+
+    if generated is None:
+        fallback = _make_follow_up(row, row.answer, row.evidence_note, db, assessment_id)
+        generated = [fallback.removeprefix("Follow-up: ")] if fallback else []
+
+    for question_text in generated:
+        db.add(Question(
+            assessment_id=assessment_id,
+            domain=row.domain,
+            question="Follow-up: " + question_text,
+            status="open",
+        ))
     db.commit()
-    return {"saved": True, "question_id": row.id}
+
+    rows = db.query(Question).filter(Question.assessment_id == assessment_id).order_by(Question.id).all()
+    summary = _question_payload(rows)
+    item.status = "Questionnaire completed" if summary["complete"] else "Questionnaire in progress"
+    db.commit()
+    return {
+        "saved": True,
+        "question_id": row.id,
+        "follow_up_added": bool(generated),
+        "follow_ups_added": len(generated),
+        "question_generation": agent_mode,
+        **summary,
+    }
 
 @router.get("/{assessment_id}/risks")
 def list_risks(assessment_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
@@ -214,7 +355,23 @@ def generate_risks(assessment_id: int, db: Session = Depends(get_db), user: User
     model_info = next((u.inspection or {} for u in uploads if u.upload_kind == "model"), {})
     dataset_profiles = [(u.upload_kind, u.inspection or {}) for u in uploads if u.upload_kind in ALLOWED_DATASET_KINDS]
     answers = db.query(Question).filter(Question.assessment_id == assessment_id).all()
-    answered = {q.domain: q.answer for q in answers if q.answer}
+    risk_question_domains = {
+        "Security": ["Security"],
+        "Fairness": ["Fairness"],
+        "Privacy": ["Privacy"],
+        "Reliability": ["Performance", "Safety"],
+        "Data quality": ["Data"],
+        "Human oversight": ["Human oversight"],
+        "Operational": ["Deployment", "Monitoring", "Incident response"],
+        "Societal impact": ["Impact", "Transparency", "Safety"],
+    }
+    answered = {
+        domain: " | ".join(
+            f"Response: {q.answer[:700]}" + (f" | Evidence: {q.evidence_note[:500]}" if q.evidence_note else "")
+            for q in answers if q.domain in domains and q.answer
+        )
+        for domain, domains in risk_question_domains.items()
+    }
     candidates = [
       ("Security", "Unverified model package and dependency security", "Uploaded artifacts and dependencies have not undergone isolated execution or a complete security scan.", 3, 5, "Run dependency and static analysis scans; evaluate artifacts only in a restricted sandbox."),
       ("Fairness", "Unverified subgroup fairness", "No independently verified subgroup fairness results are available from intake alone.", 3, 5, "Evaluate relevant groups with suitable labels and protected-group data; document limitations."),
@@ -226,7 +383,7 @@ def generate_risks(assessment_id: int, db: Session = Depends(get_db), user: User
       ("Societal impact", "Potential downstream harm not fully characterized", "Affected stakeholders and foreseeable misuse require deployment-context assessment.", 2, 5, "Conduct stakeholder impact analysis and assess foreseeable misuse and downstream effects."),
     ]
     for domain,title,desc,lik,impact,mit in candidates:
-        answer = answered.get(domain) or answered.get("Impact") or ""
+        answer = answered.get(domain, "")
         if domain == "Data quality" and dataset_profiles:
             desc += " Dataset files were supplied, but only structural checks were run."
         if domain == "Security" and model_info.get("warnings"):

@@ -38,7 +38,9 @@ SentinelX AI GRC is a prototype platform for organizing AI system assessments. I
 ### Assessment and governance workflow
 
 - Run the preliminary technical assessment and review its findings.
-- Start and complete a persisted evidence questionnaire. Answers and evidence notes are saved against the assessment.
+- Complete a persisted, adaptive evidence interview. Answers and evidence references are saved against the assessment.
+- Generate targeted follow-up questions when an answer is vague, uncertain or signals a potential risk. Follow-ups are bounded to prevent endless questioning.
+- Track answered questions, open questions, generated follow-ups and missing evidence references.
 - Generate and review a preliminary risk register across eight AI risk domains.
 - Risk scoring uses likelihood and impact values on a 1–5 scale, with a product score from 1–25.
 - View framework scope and compliance information for the supported frameworks.
@@ -154,6 +156,8 @@ Copy `Backend/.env.example` to `Backend/.env` and configure values as needed:
 | `MAX_UPLOAD_MB` | `100` | Maximum size of an individual upload in MB |
 | `MAX_ZIP_FILES` | `5000` | Maximum number of ZIP entries inspected |
 | `SECRET_KEY` | Example placeholder | Secret used to sign authentication tokens |
+| `GROQ_API_KEY` | Empty | Groq API key used by the adaptive questioning agent |
+| `GROQ_MODEL` | `openai/gpt-oss-20b` | Groq model used to evaluate answers and generate follow-up questions |
 
 **Before using accounts beyond local development, replace `SECRET_KEY` with a long, randomly generated secret.** Keep it private and stable across restarts. Never commit `.env` files or real secrets.
 
@@ -180,7 +184,7 @@ Change this value if the API is hosted at another address. The backend CORS conf
 7. Generate and review the preliminary risk register.
 8. Review the framework scope/compliance information and export the consolidated or framework-specific report in PDF or DOCX format.
 
-The questionnaire is persisted and its answers are associated with the assessment. Treat responses as user-provided declarations unless independently supported by evidence.
+The questioning agent uses transparent, rule-based branching to adapt follow-up questions to response quality and risk signals. It does not call an external LLM or invent evidence. Answers and evidence references are persisted against the assessment. Treat responses as user-provided declarations unless independently supported by evidence.
 
 ## API overview
 
@@ -216,6 +220,12 @@ Authorization: Bearer <access_token>
 
 For exact request and response schemas, use the interactive Swagger documentation at `/docs` while the backend is running.
 
+Run the adaptive-questionnaire unit tests from the `Backend` directory:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
 ## Security and data handling
 
 - Passwords are hashed before storage; plaintext passwords are not stored by the authentication implementation.
@@ -235,7 +245,7 @@ For exact request and response schemas, use the interactive Swagger documentatio
 - India AI Governance Guidelines alignment does not by itself establish statutory compliance.
 - CSV profiling is structural; it does not independently establish data quality, fairness, privacy, or representativeness.
 - ZIP metadata inspection is not malware scanning, model validation, or dynamic model evaluation.
-- User-entered answers and evidence notes are not independently verified.
+- The adaptive interviewer uses deterministic rules, not a connected generative AI/LLM service. User-entered answers and evidence notes are not independently verified.
 - Email verification, password reset, rate limiting, organization membership/invitations, production-grade upload isolation, and a full security review are not implemented as production controls.
 - The default local configuration is intended for development. Configure secrets, HTTPS, CORS, database backups, upload handling, and deployment security before exposing the service publicly.
 
@@ -244,3 +254,15 @@ For exact request and response schemas, use the interactive Swagger documentatio
 ## License
 
 See [LICENSE](LICENSE).
+
+
+## Groq-powered adaptive questioning agent
+
+The questionnaire can use Groq to generate contextual follow-up questions from each answer. The default model is `openai/gpt-oss-20b`. The backend sends only assessment context and questionnaire text; uploaded model and dataset files are not sent to Groq.
+
+1. Install backend dependencies: `pip install -r requirements.txt`.
+2. Copy `Backend/.env.example` to `Backend/.env` (or create `Backend/.env`).
+3. Set `GROQ_API_KEY` to your key and optionally set `GROQ_MODEL=openai/gpt-oss-20b`.
+4. Restart the FastAPI backend.
+
+The API generates up to three follow-up questions per answer and up to five follow-ups per assessment domain. If Groq is not configured or temporarily unavailable, the existing rule-based fallback is used so answers are still saved. Keep the API key in the backend environment only; never put it in frontend code or commit `.env`.

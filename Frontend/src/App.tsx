@@ -39,9 +39,10 @@ export default function App() {
   const [notice, setNotice] = useState('')
   const [apiOnline, setApiOnline] = useState(false)
   const [agentQuestions, setAgentQuestions] = useState<any[]>([])
-  const [agentProgress, setAgentProgress] = useState({answered:0,total:0})
+  const [agentProgress, setAgentProgress] = useState({answered:0,total:0,open:0,follow_ups:0,evidence_gaps:0,complete:false,progress_percent:0})
   const [risks, setRisks] = useState<any[]>([])
   const [answers, setAnswers] = useState<Record<number,string>>({})
+  const [evidenceNotes, setEvidenceNotes] = useState<Record<number,string>>({})
   const API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
 
   async function refresh() {
@@ -100,16 +101,35 @@ export default function App() {
   }
 
   async function loadAgent(id: number) {
-    const data = await fetch(`${API_URL}/api/assessments/${id}/agent/start`, {method:'POST',headers:authHeaders()}).then(r=>r.json())
-    setAgentQuestions(data.questions || []); setAgentProgress({answered:data.answered||0,total:data.total||0})
-    const riskData = await fetch(`${API_URL}/api/assessments/${id}/risks`,{headers:authHeaders()}).then(r=>r.json())
-    setRisks(Array.isArray(riskData)?riskData:[])
+    const response = await fetch(`${API_URL}/api/assessments/${id}/agent/start`, {method:'POST',headers:authHeaders()})
+    if (!response.ok) throw new Error('Could not load the questioning agent.')
+    const data = await response.json()
+    setAgentQuestions(data.questions || [])
+    setAgentProgress({
+      answered:data.answered||0,total:data.total||0,open:data.open||0,
+      follow_ups:data.follow_ups||0,evidence_gaps:data.evidence_gaps||0,
+      complete:!!data.complete,progress_percent:data.progress_percent||0
+    })
+    setAnswers(old => ({...old,...Object.fromEntries((data.questions||[]).map((q:any)=>[q.id,q.answer||'']))}))
+    setEvidenceNotes(old => ({...old,...Object.fromEntries((data.questions||[]).map((q:any)=>[q.id,q.evidence_note||'']))}))
+    const riskResponse = await fetch(`${API_URL}/api/assessments/${id}/risks`,{headers:authHeaders()})
+    if (riskResponse.ok) {
+      const riskData = await riskResponse.json()
+      setRisks(Array.isArray(riskData)?riskData:[])
+    }
   }
   async function saveAnswer(qid:number) {
     if(!selected || !answers[qid]?.trim()) return
-    const r=await fetch(`${API_URL}/api/assessments/${selected.id}/agent/questions/${qid}/answer`,{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({answer:answers[qid]})})
-    if(!r.ok) throw new Error('Could not save answer')
-    await loadAgent(selected.id); setNotice('Answer saved.')
+    const r=await fetch(`${API_URL}/api/assessments/${selected.id}/agent/questions/${qid}/answer`,{
+      method:'POST',
+      headers:authHeaders({'Content-Type':'application/json'}),
+      body:JSON.stringify({answer:answers[qid],evidence_note:evidenceNotes[qid]||''})
+    })
+    const result = await r.json().catch(()=>({}))
+    if(!r.ok) throw new Error(result.detail || 'Could not save answer')
+    await loadAgent(selected.id)
+    const count = Number(result.follow_ups_added || 0)
+    setNotice(count ? `Response saved. ${count} follow-up question${count===1?'':'s'} added using ${result.question_generation || 'the questioning agent'}.` : `Response saved. No further question was needed (${result.question_generation || 'questioning agent'}).`)
   }
   async function generateRisks() {
     if(!selected) return
@@ -146,7 +166,7 @@ export default function App() {
       <div className="nav-label spaced">ASSESSMENT</div>
       <button className="nav-item muted" onClick={()=>{setNotice('Model package inspection is available inside each assessment.');setPage('dashboard')}}><BrainCircuit size={18}/> Model analysis</button>
       <button className="nav-item muted" onClick={()=>{setNotice('CSV dataset profiles are shown inside each assessment.');setPage('dashboard')}}><Database size={18}/> Datasets</button>
-      <button className="nav-item muted" onClick={()=>setNotice('The interactive GRC agent is coming in the next phase.')}><MessageSquare size={18}/> GRC agent</button>
+      <button className="nav-item" onClick={()=>{if(selected){setPage('detail');loadAgent(selected.id).catch(e=>setError(e.message))}else setNotice('Open an assessment to start its questioning agent.')}}><MessageSquare size={18}/> Questioning agent</button>
       <button className="nav-item muted" onClick={()=>{setNotice('Open an assessment to view its consolidated report.');setPage('dashboard')}}><FileText size={18}/> Reports</button>
       <div className="sidebar-bottom"><div className={`connection ${apiOnline?'online':'offline'}`}><span/> API {apiOnline?'connected':'not connected'}</div><div className="user-chip"><div className="avatar">{(user.full_name||'U').slice(0,1).toUpperCase()}</div><div><b>{user.full_name}</b><small>{user.organization}</small></div><Settings size={16}/></div></div>
     </aside>
@@ -203,9 +223,26 @@ export default function App() {
           {selected.uploads?.filter(u=>u.upload_kind==='model').map(u=><div className="panel inspection" key={u.id}><h2>ZIP inspection results</h2><p>Archive metadata inspection. No uploaded code was executed.</p><div className="inspection-grid">{([['Archive valid','archive_valid'],['Structure checks passed','safe_to_extract'],['File count','file_count'],['Uncompressed size (bytes)','total_uncompressed_bytes']] as const).map(([label,key])=><div className="inspection-stat" key={key}><small>{label}</small><b>{String((u.inspection as any)?.[key] ?? 'Not available')}</b></div>)}</div><h3>Detected model files</h3>{((u.inspection as any)?.model_files||[]).length ? <ul>{(u.inspection as any).model_files.map((f:string)=><li key={f}>{f}</li>)}</ul>:<p className="muted-text">No recognized model file extensions found.</p>}<h3>Configuration files</h3>{((u.inspection as any)?.configuration_files||[]).length ? <ul>{(u.inspection as any).configuration_files.map((f:string)=><li key={f}>{f}</li>)}</ul>:<p className="muted-text">No recognized configuration files found.</p>}{((u.inspection as any)?.warnings||[]).map((w:string)=><div className="warning-line" key={w}><AlertCircle size={15}/>{w}</div>)}</div>)}
           {selected.uploads?.filter(u=>['training','validation','test'].includes(u.upload_kind)).map(u=>{const profile=u.inspection as any;return <div className="panel inspection" key={u.id}><h2>{u.upload_kind[0].toUpperCase()+u.upload_kind.slice(1)} dataset profile</h2><p>{u.original_filename} · Structural CSV analysis only</p><div className="inspection-grid"><div className="inspection-stat"><small>Rows inspected</small><b>{profile?.row_count ?? 'N/A'}{profile?.sampled?' +':''}</b></div><div className="inspection-stat"><small>Columns</small><b>{profile?.column_count ?? 'N/A'}</b></div><div className="inspection-stat"><small>Analysis</small><b>{profile?.analysis_status ?? 'Pending'}</b></div><div className="inspection-stat"><small>Sampled</small><b>{profile?.sampled?'Yes':'No'}</b></div></div>{profile?.columns?.length ? <div className="table-card dataset-table"><table><thead><tr><th>COLUMN</th><th>INFERRED TYPE</th><th>MISSING</th><th>UNIQUE SAMPLE</th></tr></thead><tbody>{profile.columns.map((c:any)=><tr key={c.name}><td><b>{c.name}</b></td><td>{c.inferred_type}</td><td>{c.missing_count} ({c.missing_percent}%)</td><td>{c.unique_values_sample}</td></tr>)}</tbody></table></div>:<p className="muted-text">No column profile available.</p>}{(profile?.warnings||[]).map((w:string)=><div className="warning-line" key={w}><AlertCircle size={15}/>{w}</div>)}</div>})}
           <div className="coming-panel"><Activity size={20}/><div><b>Preliminary NIST AI RMF assessment</b><p>Limited intake checks and evidence mapping. This is not a compliance certification.</p></div><button className="primary" disabled={busy} onClick={runAssessment}>{busy ? 'Running...' : selected.findings?.length ? 'Run again' : 'Run assessment'}</button></div>
-          <div className="panel" style={{marginTop:18}}><div className="section-heading"><div><h2><MessageSquare size={18}/> Assessment questioning agent</h2><p>Answer the evidence questions. Answers are saved to this assessment.</p></div><button className="secondary" onClick={()=>loadAgent(selected.id)}>Load questions</button></div>
-            <div className="report-stats"><div><strong>{agentProgress.answered}</strong><span>Answered</span></div><div><strong>{agentProgress.total}</strong><span>Total questions</span></div></div>
-            {agentQuestions.map((q:any)=><div className="finding-row" key={q.id}><div className="finding-top"><b>{q.domain}</b><span className={`finding-status ${q.status==='answered'?'pass':'insufficient_evidence'}`}>{q.status}</span></div><p>{q.question}</p><textarea style={{width:'100%',minHeight:76,padding:12,border:'1px solid #dce2ea',borderRadius:8,font:'inherit'}} value={answers[q.id] ?? q.answer ?? ''} onChange={e=>setAnswers(old=>({...old,[q.id]:e.target.value}))} placeholder="Type your answer or describe the supporting evidence..."/><div style={{display:'flex',justifyContent:'flex-end',marginTop:8}}><button className="secondary" onClick={()=>saveAnswer(q.id)}>Save answer</button></div></div>)}
+          <div className="panel" style={{marginTop:18}}><div className="section-heading"><div><h2><MessageSquare size={18}/> Adaptive questioning agent</h2><p>Groq evaluates each response and can generate multiple contextual follow-ups, including follow-up rounds. If the API is unavailable, the agent uses its rule-based fallback.</p></div><button className="secondary" onClick={()=>loadAgent(selected.id).catch(e=>setError(e.message))}>Refresh interview</button></div>
+            <div className="report-stats">
+              <div><strong>{agentProgress.answered}/{agentProgress.total}</strong><span>Answered</span></div>
+              <div><strong>{agentProgress.open}</strong><span>Remaining</span></div>
+              <div><strong>{agentProgress.follow_ups}</strong><span>Follow-ups</span></div>
+              <div><strong>{agentProgress.evidence_gaps}</strong><span>Evidence gaps</span></div>
+            </div>
+            <div className="progress-track" style={{height:7,background:'#e8edf3',borderRadius:8,overflow:'hidden',margin:'12px 0 18px'}}><div style={{height:'100%',width:`${agentProgress.progress_percent}%`,background:'#287b68',transition:'width .2s'}}/></div>
+            {agentProgress.complete ? <div className="security-note"><CheckCircle2 size={18}/><div><b>Interview completed</b><p>All primary questions and generated follow-ups have responses. Review evidence gaps before generating the risk register.</p></div></div> : <p className="muted-text">The interview is complete when every primary question and generated follow-up has been answered.</p>}
+            {agentQuestions.map((q:any)=><div className="finding-row" key={q.id}>
+              <div className="finding-top"><b>{q.domain}{q.kind==='follow_up'?' · Follow-up':''}</b><span className={`finding-status ${q.status==='answered'?'pass':'insufficient_evidence'}`}>{q.status==='answered'?'Answered':'Open'}</span></div>
+              <p>{q.question}</p>
+              <label style={{display:'block',margin:'10px 0 6px'}}>Your response</label>
+              <textarea style={{width:'100%',minHeight:76,padding:12,border:'1px solid #dce2ea',borderRadius:8,font:'inherit'}} value={answers[q.id] ?? q.answer ?? ''} onChange={e=>setAnswers(old=>({...old,[q.id]:e.target.value}))} placeholder="Explain what is in place, who is responsible, and how it works..."/>
+              <label style={{display:'block',margin:'10px 0 6px'}}>Supporting evidence or reference (recommended)</label>
+              <textarea style={{width:'100%',minHeight:58,padding:12,border:'1px solid #dce2ea',borderRadius:8,font:'inherit'}} value={evidenceNotes[q.id] ?? q.evidence_note ?? ''} onChange={e=>setEvidenceNotes(old=>({...old,[q.id]:e.target.value}))} placeholder="Policy name, report, test result, document location, owner, date..."/>
+              {q.evidence_missing && <small className="warning-line"><AlertCircle size={14}/> Response saved without a supporting evidence reference.</small>}
+              <div style={{display:'flex',justifyContent:'flex-end',marginTop:8}}><button className="secondary" disabled={!answers[q.id]?.trim()} onClick={()=>saveAnswer(q.id).catch(e=>setError(e.message))}>Save response</button></div>
+            </div>)}
+            {agentQuestions.length===0 && <p className="muted-text">No questions are available. Refresh the interview to initialize it.</p>}
           </div>
           <div className="panel" style={{marginTop:18}}><div className="section-heading"><div><h2>AI risk register</h2><p>Preliminary risk scenarios. Scores are screening estimates, not verified residual risk.</p></div><button className="primary" onClick={generateRisks}>Generate risk register</button></div>
             {risks.map((r:any)=><div className="finding-row" key={r.id}><div className="finding-top"><b>{r.title}</b><span className="finding-status fail">{r.inherent_score}/25 · {r.domain}</span></div><p>{r.description}</p><p><b>Mitigation:</b> {r.mitigation}</p><small>{r.evidence}</small></div>)}
